@@ -108,6 +108,7 @@ const EXIT_STDIO_GRACE_MS = 100;
 export class ShellOutput {
   /** The end of the output: all of it until it passes the bound, then that much and a chunk. */
   private kept: Buffer[] = [];
+  private readonly filter?: (chunk?: Buffer) => Buffer;
   private keptBytes = 0;
   /** Whether `kept` starts where a line starts. */
   private keptFromLineStart = true;
@@ -121,7 +122,10 @@ export class ShellOutput {
     private readonly maxBytes: number,
     private readonly prefix: string,
     private readonly dir: string | undefined,
-  ) {}
+    filterOutput?: () => (chunk?: Buffer) => Buffer,
+  ) {
+    this.filter = filterOutput?.();
+  }
 
   private get lines(): number {
     return (
@@ -136,6 +140,10 @@ export class ShellOutput {
    * the disk takes is slowed instead of held in memory.
    */
   append(chunk: Buffer): boolean {
+    return this.keep(this.filter ? this.filter(chunk) : chunk);
+  }
+
+  private keep(chunk: Buffer): boolean {
     if (!chunk.length) return true;
     this.total += chunk.length;
     for (
@@ -173,6 +181,7 @@ export class ShellOutput {
 
   /** The output as text, once nothing more is appended. */
   async finish(): Promise<{ text: string; truncated: boolean; path?: string }> {
+    if (this.filter) this.keep(this.filter());
     const path = await this.file?.close();
     let end = Buffer.concat(this.kept);
     if (this.total <= this.maxBytes)
@@ -332,6 +341,7 @@ export async function runProcess(
   options: RunProcessOptions & { scriptOnStdin?: boolean },
 ): Promise<ProcessEnd> {
   const { timeoutMs, signal } = options;
+  signal?.throwIfAborted();
   if (command.cwd !== undefined && !existsSync(command.cwd))
     throw new ShellError(
       "spawn_failed",
@@ -469,6 +479,7 @@ export async function runShell(
     maxOutputBytes,
     options.outputFilePrefix ?? "codemode-shell",
     options.outputDir,
+    command.filterOutput,
   );
   const follower = new OutputFollower(options.ctx?.output);
   let end: ProcessEnd;

@@ -19,7 +19,12 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { commandExists, commandPath } from "../utils/cli.js";
-import { isShellError, runShell, type ShellProgram } from "../utils/shell.js";
+import {
+  isShellError,
+  runShell,
+  ShellOutput,
+  type ShellProgram,
+} from "../utils/shell.js";
 import { assertCutOf } from "./helpers/cut.js";
 import { randomText, seeded } from "./helpers/fuzz.js";
 import { ends, pidIn } from "./helpers/processes.js";
@@ -549,4 +554,25 @@ describe("output past what a command may hold in memory", () => {
       }
     },
   );
+});
+
+it("filters captured output before spilling and flushes the last bytes", async () => {
+  const out = new ShellOutput(
+    64,
+    "filtered",
+    tmp,
+    () => (chunk) =>
+      chunk
+        ? Buffer.from(chunk.toString().replaceAll("private", "masked"))
+        : Buffer.from("tail"),
+  );
+  out.append(Buffer.from("private".repeat(100)));
+  out.append(Buffer.from("private"));
+  const result = await out.finish();
+  assert.ok(result.path);
+  assert.equal(
+    readFileSync(result.path, "utf8"),
+    "masked".repeat(101) + "tail",
+  );
+  assert.doesNotMatch(result.text, /private/);
 });

@@ -76,8 +76,18 @@ export async function runProgram(
   );
   const prefix = filePrefix(program);
   const output = {
-    stdout: new ShellOutput(maxOutputBytes, prefix, ctx.outputDir),
-    stderr: new ShellOutput(maxOutputBytes, `${prefix}-stderr`, ctx.outputDir),
+    stdout: new ShellOutput(
+      maxOutputBytes,
+      prefix,
+      ctx.outputDir,
+      command.filterOutput,
+    ),
+    stderr: new ShellOutput(
+      maxOutputBytes,
+      `${prefix}-stderr`,
+      ctx.outputDir,
+      command.filterOutput,
+    ),
   };
   const finish = async () => ({
     stdout: await output.stdout.finish(),

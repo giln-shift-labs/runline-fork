@@ -8,6 +8,8 @@
 export interface SpawnCommand {
   /** The program to start. */
   program: string;
+  /** Filter each captured stream before retaining or saving it. Called without a chunk to flush. Live output is separate. */
+  filterOutput?: () => (chunk?: Buffer) => Buffer;
   /** Its arguments. A shell's script is not among them: it is `script`. */
   args: string[];
   /**
