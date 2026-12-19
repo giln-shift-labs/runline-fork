@@ -572,7 +572,7 @@ it("filters captured output before spilling and flushes the last bytes", async (
   assert.ok(result.path);
   assert.equal(
     readFileSync(result.path, "utf8"),
-    "masked".repeat(101) + "tail",
+    `${"masked".repeat(101)}tail`,
   );
   assert.doesNotMatch(result.text, /private/);
 });
