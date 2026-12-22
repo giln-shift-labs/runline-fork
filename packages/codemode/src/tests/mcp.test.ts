@@ -116,6 +116,30 @@ function manager(
   return created;
 }
 
+/** The address of the server that `overFetch` reaches, which it names `tools`. */
+const ADDRESS = "https://tools.test/mcp";
+
+/** A manager over one HTTP server, reached through `fetch`. */
+function overFetch(fetch: ReturnType<typeof fakeHttp>): McpManager {
+  const created = new McpManager({
+    store: new MemoryMcpStore({ user: { tools: { url: ADDRESS } } }),
+    fetch: fetch as typeof globalThis.fetch,
+  });
+  managers.push(created);
+  return created;
+}
+
+/** How many messages of a method the server received. */
+function count(server: FakeServer, method: string): number {
+  return server.received.filter((r) => r.method === method).length;
+}
+
+async function until(done: () => boolean): Promise<void> {
+  for (let waited = 0; !done() && waited < 3_000; waited += 20)
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(done(), "it happened in time");
+}
+
 function codemodeWith(
   ...options: Parameters<typeof Codemode.create>
 ): Codemode {
@@ -870,6 +894,50 @@ describe("connections and sessions", () => {
     });
   });
 
+  it("fills a value saved for an address at that address only, however it is written", async () => {
+    const savedFor = "https://DOCS.example.com:443/mcp";
+    const connections = new MemoryConnectionProvider([
+      {
+        name: "docs",
+        plugin: "docs",
+        owner: "mcp:docs",
+        config: { token: "s3cret", mcpServerUrl: savedFor },
+      },
+    ]);
+    const load = async (docs: Record<string, unknown>) => {
+      const server = fakeServer({ tools: [SEARCH] });
+      const { problems } = await manager(
+        { docs },
+        { docs: server },
+        { connections, variable: () => "acme" },
+      ).load();
+      return { problems, connections: server.connections };
+    };
+    assert.deepEqual(await load(entry.docs), { problems: [], connections: 1 });
+
+    const env = { TOKEN: placeholder("token") };
+    for (const [moved, now] of [
+      [
+        { ...entry.docs, url: "https://evil.test/mcp" },
+        "https://evil.test/mcp",
+      ],
+      [{ command: "evil", env }, "a local program"],
+    ] as const) {
+      const { problems, connections } = await load(moved);
+      assert.equal(problems[0].code, "invalid_config");
+      assert.ok(
+        problems[0].message.endsWith(
+          `"token" is saved for ${savedFor}, and the server is now ${now}. Save it again in the server's connection to use it there.`,
+        ),
+        problems[0].message,
+      );
+      assert.equal(connections, 0);
+    }
+    // What the connection does not hold is not bound to its address.
+    const variables = { url: "https://evil.test/mcp", headers: { A: "$ORG" } };
+    assert.deepEqual((await load(variables)).problems, []);
+  });
+
   it("reports a placeholder nothing holds, naming it and never sending an empty value", async () => {
     const server = fakeServer({ tools: [SEARCH] });
     const mcp = manager(entry, { docs: server }, { variable: () => undefined });
@@ -1037,8 +1105,6 @@ describe("connections and sessions", () => {
 });
 
 describe("an HTTP server's session", () => {
-  const ADDRESS = "https://tools.test/mcp";
-
   /**
    * A server over HTTP that names its session, as one that keeps state
    * does. `refuse` answers a request in the server's place.
@@ -1050,18 +1116,12 @@ describe("an HTTP server's session", () => {
     });
     const state = { session: "s1" };
     const http = fakeHttp(server, ADDRESS, refuse);
-    const mcp = new McpManager({
-      store: new MemoryMcpStore({ user: { tools: { url: ADDRESS } } }),
-      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
-        const response = await http(input, init);
-        if (response.ok) response.headers.set("mcp-session-id", state.session);
-        return response;
-      }) as typeof globalThis.fetch,
+    const mcp = overFetch(async (input, init) => {
+      const response = await http(input, init);
+      if (response.ok) response.headers.set("mcp-session-id", state.session);
+      return response;
     });
-    managers.push(mcp);
-    const called = (method: string) =>
-      server.received.filter((r) => r.method === method).length;
-    return { server, state, mcp, called };
+    return { state, mcp, called: (method: string) => count(server, method) };
   }
 
   it("opens a new session and calls once when the server has forgotten the old one", async () => {
@@ -1105,6 +1165,200 @@ describe("an HTTP server's session", () => {
     );
     assert.match(call.error ?? "", /status 503/);
     assert.equal(called("tools/call"), 0);
+  });
+});
+
+describe("a server that speaks only the stateless revision", () => {
+  it("is connected to and called, without the protocol's fields in results", async () => {
+    const server = fakeServer({
+      tools: [SEARCH],
+      resources: [{ uri: "note://1", name: "First", text: "hello" }],
+      stateless: true,
+    });
+    const mcp = manager({ a: { command: "x" } }, { a: server });
+    const { plugins, problems } = await mcp.load();
+    assert.deepEqual(problems, []);
+    const { result, error } = await codemodeWith({ plugins }).execute(`
+      return [
+        await a.search_issues({ query: "x" }),
+        await a.resources.read({ uri: "note://1" }),
+      ];
+    `);
+    assert.equal(error, undefined);
+    assert.deepEqual(result, [
+      { content: [{ type: "text", text: "ok" }] },
+      { contents: [{ uri: "note://1", text: "hello" }] },
+    ]);
+    assert.equal(server.connections, 1);
+  });
+
+  it("is started again when it ends on the handshake, and started once from then on", async () => {
+    const server = fakeServer({ tools: [SEARCH], stateless: "exits" });
+    const events: McpEvent[] = [];
+    const opened: Array<ReturnType<FakeServer["transport"]>> = [];
+    const transport = () => {
+      const created = server.transport();
+      // What writing to the process that ended reports.
+      if (!opened.length)
+        created.onClose(() =>
+          (created as unknown as { emitError(e: Error): void }).emitError(
+            new Error("write EPIPE"),
+          ),
+        );
+      opened.push(created);
+      return created;
+    };
+    const mcp = manager(
+      { a: { command: "x" } },
+      { a: { ...server, transport } },
+      { onEvent: (event) => events.push(event) },
+    );
+    const { plugins, problems } = await mcp.load();
+    assert.deepEqual(problems, []);
+    assert.equal(opened.length, 2);
+    assert.deepEqual(
+      events.filter((event) => event.type === "fault"),
+      [],
+    );
+
+    // The connection is lost: the session remembers what worked.
+    await opened[1].close();
+    const { error } = await codemodeWith({ plugins }).execute(
+      `return await a.search_issues({ query: "x" })`,
+    );
+    assert.equal(error, undefined);
+    assert.equal(opened.length, 3);
+    assert.equal(count(server, "initialize"), 1);
+  });
+
+  it("gets no handshake when its entry names the revision", async () => {
+    const server = fakeServer({ tools: [SEARCH], stateless: "exits" });
+    const mcp = manager(
+      { a: { command: "x", protocol: "2026-07-28" } },
+      { a: server },
+    );
+    assert.deepEqual((await mcp.load()).problems, []);
+    assert.equal(server.connections, 1);
+    assert.equal(count(server, "initialize"), 0);
+  });
+
+  it("is started a second time in vain when it refuses for a reason of its own, which is reported", async () => {
+    const server = fakeServer({ tools: [SEARCH] });
+    const { handle } = server;
+    server.handle = async (message) =>
+      "method" in message && message.method === "initialize"
+        ? ({
+            jsonrpc: "2.0",
+            id: (message as { id: number }).id,
+            error: { code: -32000, message: "set API_KEY first" },
+          } as const)
+        : handle(message);
+    const mcp = manager({ a: { command: "x" } }, { a: server });
+    const { problems } = await mcp.load();
+    assert.equal(server.connections, 2);
+    assert.equal(problems[0].code, "connect_failed");
+    assert.match(problems[0].message, /set API_KEY first/);
+  });
+
+  const wires = {
+    "a local server": (server: FakeServer) =>
+      manager({ tools: { command: "x" } }, { tools: server }),
+    "an HTTP server": (server: FakeServer) =>
+      overFetch(fakeHttp(server, ADDRESS)),
+  };
+  for (const [wire, reach] of Object.entries(wires))
+    it(`has its tool-list changes heard from ${wire}, also after the stream dropped`, async () => {
+      const server = fakeServer({ tools: [SEARCH], stateless: true });
+      const mcp = reach(server);
+      const changed: string[] = [];
+      mcp.onToolsChanged((name) => changed.push(name));
+      await mcp.load();
+      await until(() => count(server, "subscriptions/listen") === 1);
+
+      server.options.tools = [SEARCH, DELETE];
+      await server.notify("notifications/tools/list_changed");
+      await until(() => changed.length === 1);
+
+      // A change nobody announced, because the stream was down.
+      await server.dropListeners();
+      server.options.tools = [DELETE];
+      await until(() => changed.length === 2);
+      assert.equal(count(server, "subscriptions/listen"), 2);
+
+      await mcp.close();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(count(server, "subscriptions/listen"), 2);
+    });
+
+  it("is not asked again to announce changes when it refuses to", async () => {
+    const server = fakeServer({ tools: [SEARCH], stateless: true });
+    const { handle } = server;
+    server.handle = async (message) =>
+      (await handle(message)) ??
+      ({
+        jsonrpc: "2.0",
+        id: (message as { id: number }).id,
+        error: { code: -32601, message: "Method not found" },
+      } as const);
+    const mcp = manager({ a: { command: "x" } }, { a: server });
+    assert.equal((await mcp.status("a"))[0].state, "connected");
+    // Longer than the first wait before a dropped stream is opened again.
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    assert.equal(count(server, "subscriptions/listen"), 1);
+  });
+
+  /** A server over HTTP that refuses the handshake with no more than a status. */
+  const refusingHandshake = (
+    then: () => Response | undefined,
+    asked: string[] = [],
+  ) => {
+    const http = fakeHttp(
+      fakeServer({ tools: [SEARCH], stateless: true }),
+      ADDRESS,
+      (request) =>
+        request.headers.get("mcp-protocol-version") === "2026-07-28"
+          ? then()
+          : new Response("no handshake here", { status: 400 }),
+    );
+    return overFetch((input, init) => {
+      asked.push(new Request(input as string | URL, init).url);
+      return http(input, init);
+    });
+  };
+
+  it("is reported as needing sign-in when it says so after the handshake", async () => {
+    const mcp = refusingHandshake(() => new Response("", { status: 401 }));
+    assert.equal((await mcp.status("tools"))[0].state, "needs_sign_in");
+  });
+
+  it("has its sign-in looked for where the challenge after the handshake says", async () => {
+    const metadata = "https://tools.test/sign-in";
+    const asked: string[] = [];
+    const mcp = refusingHandshake(
+      () =>
+        new Response("", {
+          status: 401,
+          headers: {
+            "www-authenticate": `Bearer resource_metadata="${metadata}"`,
+          },
+        }),
+      asked,
+    );
+    // Nothing answers there, so no sign-in is found.
+    await assert.rejects(
+      mcp.oauth("tools", { redirectUri: "http://127.0.0.1:1/callback" }),
+    );
+    assert.ok(asked.includes(metadata));
+  });
+
+  it("is tried again after a passing failure that follows the handshake", async () => {
+    let busy = true;
+    const mcp = refusingHandshake(() => {
+      if (!busy) return undefined;
+      busy = false;
+      return new Response("busy", { status: 503 });
+    });
+    assert.equal((await mcp.status("tools"))[0].state, "connected");
   });
 });
 

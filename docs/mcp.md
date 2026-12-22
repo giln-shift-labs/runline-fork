@@ -38,7 +38,7 @@ A server is a global in the code, under its name with `-` written as `_`. A tool
 codemode exec 'return await sentry.search_issues({ query: "is:unresolved" })'
 ```
 
-A call returns the tool's whole result, as MCP defines it:
+A call returns the tool's whole result, as MCP defines it, without the fields meant for the client, such as `_meta`:
 
 ```js
 const found = await sentry.search_issues({ query: "is:unresolved" });
@@ -121,6 +121,7 @@ Codemode reads that object from two files in each codemode folder:
 | `url` | HTTP | A Streamable HTTP endpoint. The legacy HTTP+SSE transport is refused |
 | `headers` | HTTP | Sent with every request |
 | `oauth` | HTTP | A pre-registered client. See [Sign in with OAuth](#sign-in-with-oauth) |
+| `protocol` | Both | `auto` or `2026-07-28`. See [Protocol versions](#protocol-versions). The default is `auto` |
 | `timeout` | Both | Seconds per request. The default is 60, and each progress notification restarts it |
 | `enabled` | Both | `false` keeps the entry without loading it |
 | `description` | Both | One sentence about the server. Without it, the server's own instructions are used |
@@ -163,6 +164,8 @@ codemode connection add docs --plugin docs --set token=$DOCS_TOKEN
 
 `${NAME}` and `$NAME` in an `env` or `headers` value are filled from the server's connection, then from the environment. `$$` is a literal `$`. A placeholder that nothing fills is an error that names it, and the server is not started.
 
+`codemode connection add` records the address of an HTTP server beside the values, in the field `mcpServerUrl`. When the entry then names another address or a local program, codemode refuses to fill a value in and starts nothing. Run `connection add` again to use the values there. In a connection without that field, such as one a host makes, values follow the entry.
+
 A value that starts with `!` is refused. Codemode never runs a command to produce a value.
 
 A server that needs no secret needs no connection.
@@ -176,6 +179,8 @@ codemode auth sentry
 ```
 
 Codemode discovers the server's authorization server, registers a client named `codemode` with it, opens the consent page, and saves the result in the server's connection. It uses the connection the server already has, and keeps the values in it, or adds one named after the server. It renews the token when it expires or is refused, and asks for `codemode auth` again when the grant can no longer be renewed.
+
+A sign-in serves the address it was made for. When the server's `url` changes, or another server takes its name, codemode sends the token nowhere else and asks for `codemode auth` again. The same applies to a sign-in saved by a version that recorded no address.
 
 For a server that does not register clients, name a client you registered:
 
@@ -237,11 +242,19 @@ Codemode keeps each server's tool list in the `mcp` folder beside the configurat
 - A server with no cached list is connected to once when plugins load, with a limit of 10 seconds.
 - A server that cannot be reached is reported, loads with no actions, and is left alone for one minute before codemode tries again. `codemode mcp list` always tries.
 - A server that asks for sign-in or lacks a value is tried again on every run, so a fix takes effect at once.
-- An edited `command`, `args`, `env`, `cwd`, `url`, or `headers` discards the cached list.
+- An edited `command`, `args`, `env`, `cwd`, `url`, `headers`, or `protocol` discards the cached list.
 - A server that announces a changed tool list has its list read again. The next run sees the new tools.
 - A server that sends what is not JSON-RPC, such as a log line on stdout, is reported as a warning on stderr.
 - A local server gets a short list of environment variables, such as `PATH`, `HOME`, and the proxy and certificate variables, and its entry's `env`. It does not inherit the rest of the environment.
 - When a command ends, codemode closes each local server's input and then terminates its process group, so a server started through `npx` or `uvx` ends too.
+
+## Protocol versions
+
+Codemode speaks MCP `2025-11-25` and the earlier versions back to `2024-11-05`, and the stateless version `2026-07-28`. With `auto` it starts with the handshake of the earlier versions, and moves to `2026-07-28` when the server rejects that. A server that speaks both stays on the earlier one.
+
+A local server that ends when it rejects the handshake is started a second time without one. Set `"protocol": "2026-07-28"` in its entry to skip the first start.
+
+Prompts, sampling, elicitation, and extensions, such as Tasks, Events, Skills, and Apps, are not supported in any version. A call to a tool that asks the person for input rejects. A server on `2026-07-28` sends log messages only on request, and codemode does not request them.
 
 ## Use resources
 
@@ -253,7 +266,7 @@ A server that offers resources gets three more actions:
 | `<server>.resources.templates({ cursor? })` | One page of `resourceTemplates` |
 | `<server>.resources.read({ uri })` | The resource's `contents` |
 
-A resource link in a tool's result is read with `resources.read` of the same server. Prompts, sampling, elicitation, and tasks are not supported.
+A resource link in a tool's result is read with `resources.read` of the same server.
 
 ## Embed the MCP manager
 
@@ -325,7 +338,7 @@ The [credential broker](sdk.md#sign-requests-in-the-host) does not carry MCP: it
 
 - A local server is a program that runs with the permissions of the codemode process. Codemode does not sandbox it.
 - An HTTP server receives whatever the code sends it, and the headers its entry names.
-- An entry can name any environment variable as a placeholder. Trusting a project lets its servers receive the variables their entries name.
+- An entry can name any environment variable as a placeholder. Trusting a project lets its servers receive the variables their entries name, at whatever address they name.
 - A tool's `access` label and hints are the server's own claims. Treat the tools of a server you do not know as writes.
 - A tool's description, a server's instructions, and every result are text from the server. They reach the agent through discovery and can try to steer it.
 - The MCP client needs Node.js 22.19 or later. On an older Node.js, codemode reports the servers as a problem and loads everything else.
